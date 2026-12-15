@@ -5,19 +5,22 @@ La entidad publica una tabla de cuotas (montos de 500.000 a 50.000.000 Gs, a
 un plazo de la tabla, la cuota de la tabla manda: el formulario la usa como
 "Cuota deseada" y deriva de ella el gasto administrativo.
 
-**La tabla no toca ningún porcentaje.** La tasa sigue siendo la de BR-LOAN-007
-(`tasa_vigente(plazo)`) y el tope de cargos el de BR-LOAN-006; lo que la tabla
-fija es la *cuota*, y la diferencia entre esa cuota y la que da el capital solo
-a la tasa legal entra como gasto administrativo financiado, por el mismo
-camino que "Cuota deseada" (`loan_math.cargo_para_cuota_objetivo`). Por eso no
-hay cambio de servidor, proto ni base: el servidor recalcula el cronograma y
-vuelve a validar el tope al guardar, igual que con cualquier cuota objetivo.
+**La tabla no toca los porcentajes generales.** La tasa sigue siendo la de
+BR-LOAN-007 (`tasa_vigente(plazo)`) y el tope de cargos el de BR-LOAN-006; lo
+que la tabla fija es la *cuota*, y la diferencia entre esa cuota y la que da el
+capital a la tasa del plazo entra como gasto administrativo financiado, por el
+mismo camino que "Cuota deseada" (`loan_math.cargo_para_cuota_objetivo`). El
+servidor recalcula el cronograma y vuelve a validar el tope al guardar.
 
-Consecuencia que no hay que "arreglar" bajando la tasa: en las celdas donde la
-cuota publicada es **menor** que la que da el capital a la tasa legal (6 meses
-desde 20.000.000 Gs) la tabla no se puede honrar sin cobrar menos interés que
-el fijado, así que esas celdas no se aplican -- el formulario lo avisa y queda
-el cálculo normal. `tests/client/test_tarifario.py` fija cuáles son.
+Excepción (2026-12-15, aprobada por la dirección de la entidad): en las 7
+celdas donde la cuota publicada es **menor** que la que da el capital solo a
+la tasa del plazo (6 meses desde 20.000.000 Gs), el préstamo se guarda con una
+tasa de excepción menor (`TASAS_EXCEPCION`, espejo manual de
+`cas_server/config.LOAN_TARIFF_RATE_EXCEPTIONS`) y el gasto administrativo
+completa los últimos guaraníes. La tasa base no cambia. **No se avisa en
+pantalla**: el registro es solo interno (AuditLog TARIFARIO_EXCEPCION en el
+servidor). `tests/client/test_tarifario.py` fija las celdas y que el espejo
+coincida con el servidor.
 
 Fuera de la tabla (otro monto u otro plazo) nada cambia. No se interpola:
 un monto intermedio no tiene cuota publicada.
@@ -61,6 +64,41 @@ _TABLA: dict[int, tuple[int, int, int, int]] = {
 }
 
 
+# (capital, plazo) -> tasa anual de excepción. Espejo manual de
+# cas_server/config.py's LOAN_TARIFF_RATE_EXCEPTIONS (no hay fuente compartida
+# entre los dos procesos); test_tarifario.py compara ambos.
+TASAS_EXCEPCION: dict[tuple[int, int], Decimal] = {
+    (20_000_000, 6): Decimal("0.3810"),
+    (25_000_000, 6): Decimal("0.3671"),
+    (30_000_000, 6): Decimal("0.3578"),
+    (35_000_000, 6): Decimal("0.3317"),
+    (40_000_000, 6): Decimal("0.3268"),
+    (45_000_000, 6): Decimal("0.3229"),
+    (50_000_000, 6): Decimal("0.3198"),
+}
+
+
+def _capital_entero(capital: Decimal | str | int) -> int | None:
+    try:
+        capital_dec = Decimal(str(capital))
+    except ArithmeticError:
+        return None
+    if not capital_dec.is_finite() or capital_dec != capital_dec.to_integral_value():
+        return None
+    return int(capital_dec)
+
+
+def tasa_excepcion_tarifario(
+    capital: Decimal | str | int, plazo_meses: int | None
+) -> Decimal | None:
+    """La tasa de excepción del tarifario para este capital y plazo exactos,
+    o None si la celda usa la tasa normal del plazo."""
+    entero = _capital_entero(capital)
+    if entero is None or plazo_meses is None:
+        return None
+    return TASAS_EXCEPCION.get((entero, plazo_meses))
+
+
 def montos_tarifario() -> tuple[int, ...]:
     """Los montos de la tabla, de menor a mayor."""
     return tuple(sorted(_TABLA))
@@ -72,13 +110,10 @@ def cuota_tarifario(capital: Decimal | str | int, plazo_meses: int) -> Decimal |
     Solo coincide un monto exacto (en guaraníes enteros) y uno de los cuatro
     plazos publicados; no hay interpolación.
     """
-    try:
-        capital_dec = Decimal(str(capital))
-    except ArithmeticError:
+    entero = _capital_entero(capital)
+    if entero is None:
         return None
-    if capital_dec != capital_dec.to_integral_value():
-        return None
-    fila = _TABLA.get(int(capital_dec))
+    fila = _TABLA.get(entero)
     if fila is None or plazo_meses not in PLAZOS_TARIFARIO:
         return None
     return Decimal(fila[PLAZOS_TARIFARIO.index(plazo_meses)])

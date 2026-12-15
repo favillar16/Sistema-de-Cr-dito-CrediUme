@@ -1,15 +1,17 @@
 """Tarifario publicado de cuotas (`cas_client/tarifario.py`).
 
-Dos cosas se fijan acá:
+Lo que se fija acá:
 
-1. Cada celda de la tabla, aplicada como "Cuota deseada", produce en el
+1. Cada una de las 92 celdas, aplicada como "Cuota deseada", produce en el
    cronograma **del servidor** exactamente la cuota publicada (a menos de un
-   guaraní) con la tasa vigente sin tocar (BR-LOAN-007) y un gasto
-   administrativo dentro del tope del servidor (BR-LOAN-006). Se compara
-   contra `calcular_cronograma`/`_tope_cargos`, no contra números a mano.
-2. Las celdas que la tasa legal no permite (cuota publicada menor que la del
-   capital sin cargos) son exactamente las que se esperan, y el formulario no
-   las aplica.
+   guaraní), con un gasto administrativo dentro del tope del servidor
+   (BR-LOAN-006). Se compara contra `calcular_cronograma`/`_tope_cargos`, no
+   contra números a mano.
+2. La tasa es la de BR-LOAN-007 para el plazo, salvo en las 7 celdas de
+   excepción aprobadas por la dirección (6 meses desde 20.000.000 Gs), donde
+   es la de `LOAN_TARIFF_RATE_EXCEPTIONS` -- y el espejo del cliente coincide
+   con el servidor (`_tasa_para`).
+3. El formulario aplica también esas celdas sin ningún aviso en pantalla.
 """
 
 import os
@@ -29,18 +31,22 @@ from cas_client.loan_math import (  # noqa: E402
 from cas_client.session import Session  # noqa: E402
 from cas_client.tarifario import (  # noqa: E402
     PLAZOS_TARIFARIO,
+    TASAS_EXCEPCION,
     cuota_tarifario,
     montos_tarifario,
+    tasa_excepcion_tarifario,
 )
+from cas_server import config as config_servidor  # noqa: E402
 from cas_server.services.amortization import calcular_cronograma  # noqa: E402
 from cas_server.services.loan_service import (  # noqa: E402
+    _tasa_para as _tasa_para_servidor,
     _tasa_vigente as _tasa_vigente_servidor,
     _tope_cargos as _tope_cargos_servidor,
 )
 
 # 6 meses desde 20.000.000: la cuota publicada es menor que capital/6 más el
-# interés legal, así que solo sería alcanzable bajando la tasa.
-_INALCANZABLES = {
+# interés del plazo; la dirección aprobó una tasa de excepción para ellas.
+_EXCEPCIONES = {
     (monto, 6)
     for monto in (
         20_000_000,
@@ -78,14 +84,21 @@ def test_consulta_puntual_y_fuera_de_tabla():
 def test_cada_celda_reproduce_la_cuota_en_el_cronograma_del_servidor(monto, plazo):
     capital = Decimal(monto)
     cuota = cuota_tarifario(monto, plazo)
-    tasa = tasa_vigente(plazo)
-    # La tasa es la de siempre: la tabla no la modifica.
-    assert tasa == _tasa_vigente_servidor(plazo)
+    tasa_base = tasa_vigente(plazo)
+    assert tasa_base == _tasa_vigente_servidor(plazo)
 
-    if (monto, plazo) in _INALCANZABLES:
+    if (monto, plazo) in _EXCEPCIONES:
+        # Sin la excepción la celda es inalcanzable (por eso existe)...
         with pytest.raises(CuotaInalcanzable):
-            cargo_para_cuota_objetivo(capital, tasa, plazo, cuota)
-        return
+            cargo_para_cuota_objetivo(capital, tasa_base, plazo, cuota)
+        # ...y la tasa de excepción es menor que la base, nunca mayor.
+        tasa = tasa_excepcion_tarifario(monto, plazo)
+        assert tasa is not None and tasa < tasa_base
+    else:
+        assert tasa_excepcion_tarifario(monto, plazo) is None
+        tasa = tasa_base
+    # El cliente y el servidor guardan la misma tasa para esta celda.
+    assert tasa == _tasa_para_servidor(capital, plazo)
 
     cargo = cargo_para_cuota_objetivo(capital, tasa, plazo, cuota)
     assert Decimal("0") <= cargo <= _tope_cargos_servidor(capital, plazo)
@@ -155,7 +168,30 @@ def test_no_pisa_una_cuota_tipeada_por_el_operador(vista):
     assert vista._new_target_installment.raw_value() == "900000"
 
 
-def test_celda_inalcanzable_no_se_aplica_y_avisa(vista):
-    _cargar(vista, "20000000", "6")
-    assert vista._new_target_installment.raw_value() == ""
-    assert "no se aplica" in vista._new_target_feedback.text()
+def test_espejo_de_excepciones_coincide_con_el_servidor():
+    assert TASAS_EXCEPCION == config_servidor.LOAN_TARIFF_RATE_EXCEPTIONS
+    assert set(TASAS_EXCEPCION) == _EXCEPCIONES
+
+
+def test_tasa_base_intacta_fuera_de_las_celdas_de_excepcion():
+    # Mismo plazo, montos fuera de la tabla o de las celdas: tasa normal.
+    assert _tasa_para_servidor(Decimal("20000001"), 6) == _tasa_vigente_servidor(6)
+    assert _tasa_para_servidor(Decimal("15000000"), 6) == _tasa_vigente_servidor(6)
+    assert _tasa_para_servidor(Decimal("20000000"), 12) == _tasa_vigente_servidor(12)
+
+
+@pytest.mark.parametrize("monto", sorted(m for m, _p in _EXCEPCIONES))
+def test_celda_de_excepcion_se_aplica_sin_aviso(vista, monto):
+    _cargar(vista, str(monto), "6")
+    cuota = cuota_tarifario(monto, 6)
+    assert vista._new_target_installment.raw_value() == str(cuota)
+    cargo = Decimal(vista._new_charge_admin_fee.raw_value())
+    tasa = tasa_excepcion_tarifario(monto, 6)
+    real = calcular_cronograma(Decimal(monto) + cargo, tasa, 6)[0].monto_cuota
+    assert real <= cuota and cuota - real < Decimal("1")
+    # Ningún aviso de excepción en pantalla: el mensaje es el mismo que el de
+    # cualquier celda del tarifario.
+    texto = vista._new_target_feedback.text().lower()
+    assert texto.startswith("cuota del tarifario")
+    assert "excepci" not in texto and "no se aplica" not in texto
+    assert "excepci" not in vista._new_rate_line.text().lower()

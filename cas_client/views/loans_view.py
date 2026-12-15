@@ -51,7 +51,7 @@ from cas_client.loan_math import (
     tope_cargos,
 )
 from cas_client.page_layout import aplicar_hoja
-from cas_client.tarifario import cuota_tarifario
+from cas_client.tarifario import cuota_tarifario, tasa_excepcion_tarifario
 from cas_client.rbac_ui import (
     FIXED_INTEREST_RATE,
     MAX_CHARGES_RATIO,
@@ -272,14 +272,23 @@ def _es_monto_positivo(texto: str) -> bool:
         return False
 
 
-def _tasa_de_plazo(plazo_meses: int) -> Decimal:
+def _tasa_de_plazo(plazo_meses: int, capital: str | None = None) -> Decimal:
     """BR-LOAN-007: la tasa que el servidor va a guardar para ese plazo.
+
+    Con `capital`, si la celda (capital, plazo) tiene tasa de excepción del
+    tarifario (`cas_client/tarifario.py`) devuelve esa, igual que el servidor
+    (`loan_service._tasa_para`). Sin aviso en pantalla, por decisión de la
+    entidad: el registro de la excepción es interno.
 
     Atajo sobre `loan_math.tasa_vigente` con las constantes de esta pantalla,
     para que los tres cálculos de la propuesta (cuota deseada, cuota
     resultante y cronograma estimado) no puedan quedarse con la tasa base
     mientras el servidor usa otra.
     """
+    if capital:
+        excepcion = tasa_excepcion_tarifario(capital, plazo_meses)
+        if excepcion is not None:
+            return excepcion
     return tasa_vigente(plazo_meses, Decimal(FIXED_INTEREST_RATE), RATE_MIN_TERM_MONTHS)
 
 
@@ -1259,7 +1268,7 @@ class LoansView(BaseView):
         try:
             cargo = cargo_para_cuota_objetivo(
                 Decimal(principal),
-                _tasa_de_plazo(term_months),
+                _tasa_de_plazo(term_months, principal),
                 term_months,
                 Decimal(objetivo_texto),
                 otros_cargos=otros,
@@ -1273,7 +1282,7 @@ class LoansView(BaseView):
         getattr(self, f"{prefix}_charge_admin_fee").set_amount(str(cargo))
         resultante = cuota_estimada(
             Decimal(principal),
-            _tasa_de_plazo(term_months),
+            _tasa_de_plazo(term_months, principal),
             term_months,
             otros + cargo,
         )
@@ -1322,7 +1331,7 @@ class LoansView(BaseView):
         try:
             cuotas = cronograma_estimado(
                 Decimal(principal),
-                _tasa_de_plazo(term_months),
+                _tasa_de_plazo(term_months, principal),
                 term_months,
                 total_cargos,
             )

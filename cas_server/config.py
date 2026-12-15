@@ -134,6 +134,26 @@ LOAN_MAX_CHARGES_RATIO = Decimal("0.40")  # 40% anual, tope de cargos financiado
 # positivo); esto sólo cambia lo que se cobra, no lo que se acepta.
 LOAN_RATE_MIN_TERM_MONTHS = 12
 
+# Tarifario publicado (2026-12-15, aprobado por la dirección de la entidad).
+# Excepciones a la tasa de BR-LOAN-007 para las celdas de la tabla de cuotas
+# cuya cuota publicada es **menor** que la que da el capital a la tasa del
+# plazo: (capital exacto en Gs, plazo en meses) -> tasa anual. Cada tasa es la
+# más alta de 4 decimales (Numeric(6,4)) que no se pasa de la cuota publicada;
+# el resto (unos cientos de Gs) lo completa el gasto administrativo por el
+# camino de "Cuota deseada". Fuera de estas celdas exactas no cambia nada, y la
+# tasa base no se toca. Se aplica sin aviso en pantalla; cada aplicación deja
+# un AuditLog TARIFARIO_EXCEPCION. Espejado a mano en cas_client/tarifario.py
+# (test_tarifario.py lo fija).
+LOAN_TARIFF_RATE_EXCEPTIONS: dict[tuple[int, int], Decimal] = {
+    (20_000_000, 6): Decimal("0.3810"),
+    (25_000_000, 6): Decimal("0.3671"),
+    (30_000_000, 6): Decimal("0.3578"),
+    (35_000_000, 6): Decimal("0.3317"),
+    (40_000_000, 6): Decimal("0.3268"),
+    (45_000_000, 6): Decimal("0.3229"),
+    (50_000_000, 6): Decimal("0.3198"),
+}
+
 # BR-LOAN-017 (2026-09-22). Interés moratorio: una sola tasa con carácter
 # moratorio y punitorio sobre **cada cuota vencida e impaga**, tal como ya lo
 # declaraban el Pagaré y el Contrato desde 2026-09-02 sin que nadie lo
