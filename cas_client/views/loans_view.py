@@ -51,6 +51,7 @@ from cas_client.loan_math import (
     tope_cargos,
 )
 from cas_client.page_layout import aplicar_hoja
+from cas_client.tarifario import cuota_tarifario, tasa_excepcion_tarifario
 from cas_client.rbac_ui import (
     FIXED_INTEREST_RATE,
     MAX_CHARGES_RATIO,
@@ -271,14 +272,23 @@ def _es_monto_positivo(texto: str) -> bool:
         return False
 
 
-def _tasa_de_plazo(plazo_meses: int) -> Decimal:
+def _tasa_de_plazo(plazo_meses: int, capital: str | None = None) -> Decimal:
     """BR-LOAN-007: la tasa que el servidor va a guardar para ese plazo.
+
+    Con `capital`, si la celda (capital, plazo) tiene tasa de excepción del
+    tarifario (`cas_client/tarifario.py`) devuelve esa, igual que el servidor
+    (`loan_service._tasa_para`). Sin aviso en pantalla, por decisión de la
+    entidad: el registro de la excepción es interno.
 
     Atajo sobre `loan_math.tasa_vigente` con las constantes de esta pantalla,
     para que los tres cálculos de la propuesta (cuota deseada, cuota
     resultante y cronograma estimado) no puedan quedarse con la tasa base
     mientras el servidor usa otra.
     """
+    if capital:
+        excepcion = tasa_excepcion_tarifario(capital, plazo_meses)
+        if excepcion is not None:
+            return excepcion
     return tasa_vigente(plazo_meses, Decimal(FIXED_INTEREST_RATE), RATE_MIN_TERM_MONTHS)
 
 
@@ -983,6 +993,12 @@ class LoansView(BaseView):
         # cuanto el operador completa capital y plazo, para que no tenga que
         # calcularlo a mano. Solo sugiere -- no pisa un valor ya cargado, y el
         # servidor vuelve a validar el tope real al guardar.
+        # Tarifario publicado: si capital y plazo coinciden con una celda de
+        # la tabla, su cuota pasa a ser la "Cuota deseada". Va conectado
+        # *antes* que la sugerencia del tope, porque una vez que la tabla fija
+        # el gasto administrativo la sugerencia ya no debe tocarlo.
+        principal_input.editingFinished.connect(lambda: self._apply_tariff(prefix))
+        term_input.editingFinished.connect(lambda: self._apply_tariff(prefix))
         principal_input.editingFinished.connect(lambda: self._suggest_admin_fee(prefix))
         term_input.editingFinished.connect(lambda: self._suggest_admin_fee(prefix))
         term_input.editingFinished.connect(lambda: self._refresh_rate_line(prefix))
@@ -1126,6 +1142,76 @@ class LoansView(BaseView):
         ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         admin_fee_input.set_amount(str(sugerido))
 
+    def _apply_tariff(self, prefix: str) -> None:
+        """Aplica la cuota del tarifario publicado (`cas_client/tarifario.py`)
+        cuando capital y plazo coinciden con una celda de la tabla.
+
+        La cuota de la tabla se escribe en "Cuota deseada" y se aplica por el
+        mismo camino que una cuota tipeada a mano: **la tasa y el tope de
+        cargos no cambian**, la diferencia entra como gasto administrativo.
+
+        Nunca pisa una cuota deseada que escribió el operador: solo escribe
+        sobre el campo vacío o sobre la cuota que el propio tarifario puso
+        antes (`_tariff_target`). Si capital o plazo salen de la tabla, retira
+        lo que el tarifario había puesto (cuota y, si nadie lo editó, el
+        gasto administrativo derivado) para que la sugerencia normal vuelva a
+        actuar en vez de quedar una cuota de tabla para otro monto.
+        """
+        target_input = getattr(self, f"{prefix}_target_installment")
+        feedback = getattr(self, f"{prefix}_target_feedback")
+        admin_fee_input = getattr(self, f"{prefix}_charge_admin_fee")
+        puesta_antes = getattr(self, f"{prefix}_tariff_target", None)
+        cargo_antes = getattr(self, f"{prefix}_tariff_fee", None)
+        actual = target_input.raw_value()
+        es_del_tarifario = puesta_antes is not None and actual == puesta_antes
+
+        if actual and not es_del_tarifario:
+            return  # cuota tipeada por el operador: manda la suya
+
+        principal = getattr(self, f"{prefix}_principal").raw_value()
+        term_months = self._plazo_del_formulario(prefix)
+        cuota = (
+            cuota_tarifario(principal, term_months)
+            if principal and term_months is not None
+            else None
+        )
+
+        if cuota is None:
+            if es_del_tarifario:
+                target_input.clear()
+                feedback.setText("")
+                if (
+                    cargo_antes is not None
+                    and admin_fee_input.raw_value() == cargo_antes
+                ):
+                    admin_fee_input.clear()
+            setattr(self, f"{prefix}_tariff_target", None)
+            setattr(self, f"{prefix}_tariff_fee", None)
+            return
+
+        target_input.set_amount(str(cuota))
+        setattr(self, f"{prefix}_tariff_target", target_input.raw_value())
+        self._apply_target_installment(prefix)
+        if target_input.raw_value() and feedback.text().startswith(
+            "Cuota del tarifario"
+        ):
+            setattr(self, f"{prefix}_tariff_fee", admin_fee_input.raw_value())
+        else:
+            # Celda que la tasa legal no permite (la cuota publicada es menor
+            # que la del capital sin cargos): se retira la cuota de tabla y
+            # queda el cálculo normal, avisando por qué.
+            motivo = feedback.text()
+            target_input.clear()
+            if cargo_antes is not None and admin_fee_input.raw_value() == cargo_antes:
+                admin_fee_input.clear()
+            setattr(self, f"{prefix}_tariff_target", None)
+            setattr(self, f"{prefix}_tariff_fee", None)
+            feedback.setStyleSheet(f"color: {theme.ERROR}; font-size: 12px;")
+            feedback.setText(
+                f"La cuota del tarifario ({gs(str(cuota))}) no se aplica con "
+                f"la tasa vigente: {motivo}"
+            )
+
     def _apply_target_installment(
         self, prefix: str, solo_si_ya_hay: bool = False
     ) -> None:
@@ -1182,7 +1268,7 @@ class LoansView(BaseView):
         try:
             cargo = cargo_para_cuota_objetivo(
                 Decimal(principal),
-                _tasa_de_plazo(term_months),
+                _tasa_de_plazo(term_months, principal),
                 term_months,
                 Decimal(objetivo_texto),
                 otros_cargos=otros,
@@ -1196,14 +1282,19 @@ class LoansView(BaseView):
         getattr(self, f"{prefix}_charge_admin_fee").set_amount(str(cargo))
         resultante = cuota_estimada(
             Decimal(principal),
-            _tasa_de_plazo(term_months),
+            _tasa_de_plazo(term_months, principal),
             term_months,
             otros + cargo,
         )
         feedback.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 12px;")
+        origen = (
+            "Cuota del tarifario: "
+            if objetivo_texto == getattr(self, f"{prefix}_tariff_target", None)
+            else ""
+        )
         feedback.setText(
-            f"Gastos administrativos fijados en {gs(str(cargo))} para que las "
-            f"{term_months} cuotas queden en {gs(str(resultante))}."
+            f"{origen}Gastos administrativos fijados en {gs(str(cargo))} para que "
+            f"las {term_months} cuotas queden en {gs(str(resultante))}."
         )
 
     def _on_preview_schedule(self, prefix: str) -> None:
@@ -1240,7 +1331,7 @@ class LoansView(BaseView):
         try:
             cuotas = cronograma_estimado(
                 Decimal(principal),
-                _tasa_de_plazo(term_months),
+                _tasa_de_plazo(term_months, principal),
                 term_months,
                 total_cargos,
             )

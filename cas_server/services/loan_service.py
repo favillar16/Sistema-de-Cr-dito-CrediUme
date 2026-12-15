@@ -320,6 +320,47 @@ def _tasa_vigente(plazo_meses: int) -> Decimal:
     ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
+def _tasa_excepcion_tarifario(capital: Decimal, plazo_meses: int) -> Decimal | None:
+    """La tasa de excepción del tarifario publicado para este capital y plazo
+    exactos (`config.LOAN_TARIFF_RATE_EXCEPTIONS`), o None si no hay."""
+    if capital != capital.to_integral_value():
+        return None
+    return config.LOAN_TARIFF_RATE_EXCEPTIONS.get((int(capital), plazo_meses))
+
+
+def _tasa_para(capital: Decimal, plazo_meses: int) -> Decimal:
+    """La tasa que se guarda: la de excepción del tarifario si la celda
+    (capital, plazo) la tiene, si no la de BR-LOAN-007 para el plazo."""
+    excepcion = _tasa_excepcion_tarifario(capital, plazo_meses)
+    return excepcion if excepcion is not None else _tasa_vigente(plazo_meses)
+
+
+def _auditar_excepcion_tarifario(
+    sesion, prestamo: Loan, origen: str, context, ahora: datetime
+) -> None:
+    """Registro interno (solo AuditLog, nada en pantalla) de que un préstamo
+    quedó con la tasa de excepción del tarifario."""
+    if (
+        _tasa_excepcion_tarifario(prestamo.principal_amount, prestamo.term_months)
+        is None
+    ):
+        return
+    sesion.add(
+        AuditLog(
+            user_id=id_actor_actual(get_current_claims()),
+            action=(
+                f"TARIFARIO_EXCEPCION loan_id={prestamo.id} origen={origen} "
+                f"capital={prestamo.principal_amount} "
+                f"plazo={prestamo.term_months} "
+                f"tasa_aplicada={prestamo.interest_rate} "
+                f"tasa_base={_tasa_vigente(prestamo.term_months)}"
+            ),
+            ip_address=ip_remota(context),
+            timestamp=ahora,
+        )
+    )
+
+
 def _tope_cargos(capital: Decimal, plazo_meses: int) -> Decimal:
     """BR-LOAN-006 (revisado 2026-09-22): tope conjunto de los 4 cargos
     financiados, prorrateado por el plazo con el piso de un año:
@@ -407,7 +448,9 @@ def _garantia_de_solicitud(request, context) -> tuple[str | None, Decimal | None
     return (tipo or None), monto
 
 
-def _tasa_estandar_o_abortar(texto_tasa: str, plazo_meses: int, context) -> Decimal:
+def _tasa_estandar_o_abortar(
+    texto_tasa: str, capital: Decimal, plazo_meses: int, context
+) -> Decimal:
     """BR-LOAN-007: la tasa es fija para todos los roles, sin excepción.
 
     "Fija" no quiere decir "única": desde 2026-09-22 la tasa la determina el
@@ -426,7 +469,7 @@ def _tasa_estandar_o_abortar(texto_tasa: str, plazo_meses: int, context) -> Deci
     `config.LOAN_FIXED_INTEREST_RATE`/`LOAN_RATE_MIN_TERM_MONTHS` (mirroreadas
     a mano en `cas_client/`), no préstamo por préstamo.
     """
-    estandar = _tasa_vigente(plazo_meses)
+    estandar = _tasa_para(capital, plazo_meses)
     texto = texto_tasa.strip()
     if not texto:
         return estandar
@@ -719,7 +762,7 @@ class LoanServicer(loan_service_pb2_grpc.LoanServiceServicer):
             request.principal_amount, "principal_amount", context, permitir_cero=False
         )
         tasa_interes = _tasa_estandar_o_abortar(
-            request.interest_rate, request.term_months, context
+            request.interest_rate, capital, request.term_months, context
         )
         tipo_garantia, monto_garantia = _garantia_de_solicitud(request, context)
         cargos = _cargos_de_solicitud(request, context)
@@ -798,6 +841,7 @@ class LoanServicer(loan_service_pb2_grpc.LoanServiceServicer):
                     timestamp=ahora,
                 )
             )
+            _auditar_excepcion_tarifario(sesion, prestamo, "alta", context, ahora)
             sesion.commit()
 
             return loan_service_pb2.CreateLoanResponse(
@@ -867,7 +911,7 @@ class LoanServicer(loan_service_pb2_grpc.LoanServiceServicer):
             # evitar. Sigue sin poder elegirse la tasa: se recalcula, no se
             # recibe.
             tasa_anterior = prestamo.interest_rate
-            tasa_interes = _tasa_vigente(request.term_months)
+            tasa_interes = _tasa_para(capital, request.term_months)
 
             # El tope se mide sobre capital + cargos: los cargos se capitalizan
             # (BR-LOAN-006), así que suben la cuota igual que el capital.
@@ -907,6 +951,9 @@ class LoanServicer(loan_service_pb2_grpc.LoanServiceServicer):
                     ip_address=ip_remota(context),
                     timestamp=datetime.now(timezone.utc),
                 )
+            )
+            _auditar_excepcion_tarifario(
+                sesion, prestamo, "edicion", context, datetime.now(timezone.utc)
             )
             sesion.commit()
 
